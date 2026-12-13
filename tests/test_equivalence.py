@@ -1,4 +1,4 @@
-"""Correctness tests for the contiguous-qkv wrapper.
+"""Correctness tests for the contiguous k/v wrapper.
 
 Run from the repo root:
 
@@ -50,6 +50,14 @@ class EquivalenceTest(unittest.TestCase):
         want = ORIG(q.contiguous(), k.contiguous(), v.contiguous())
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
         self.assertEqual(stats()["copied"], 1)
+
+    def test_q_only_strided_is_passed_through(self):
+        q, k, v = make_qkv()
+        kc, vc = k.contiguous(), v.contiguous()
+        got = self.patched(q, kc, vc)
+        want = ORIG(q, kc, vc)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+        self.assertEqual(stats()["copied"], 0)
 
     def test_small_inputs_are_passed_through(self):
         q, k, v = make_qkv(s=64)  # 16k elements, below MIN_NUMEL

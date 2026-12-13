@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Microbenchmark: strided vs contiguous q/k/v for SDPA.
+"""Microbenchmark: strided vs contiguous k/v for SDPA.
 
 No models, no ComfyUI, no downloads.  Allocates synthetic attention tensors in
 the layout `attention_pytorch` produces (a `(b, heads, s, d)` view whose
-sequence stride is `heads * d`) and times it against the same data made
+sequence stride is `heads * d`) and times it against the same data with k/v made
 contiguous.  A gain well above 1.0 means the fallback path is slow on your
 stack and this package will help.
 
     python bench_sdpa.py
     python bench_sdpa.py --tokens 5070 33600 --backend all
+    python bench_sdpa.py --variants      # q / k / v / kv / qkv breakdown
 """
 
 from __future__ import annotations
@@ -78,6 +79,8 @@ def main() -> int:
     parser.add_argument("--dtype", choices=("fp16", "bf16"), default="fp16")
     parser.add_argument("--backend", nargs="+", default=["default"],
                         choices=["default", "flash", "efficient", "math", "cudnn", "all"])
+    parser.add_argument("--variants", action="store_true",
+                        help="break the gain down by which tensor is copied")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -95,12 +98,39 @@ def main() -> int:
     print(f"L2 cache   : {human_bytes(props.L2_cache_size)}")
     print(f"dtype      : {args.dtype}   heads {args.heads}   head_dim {args.head_dim}")
     print()
-    header = (f"{'backend':<10} {'tokens':>7} {'strided ms':>11} {'contig ms':>10} "
-              f"{'gain':>7} {'TF/s str':>9} {'TF/s ctd':>9}")
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    if args.variants:
+        header = f"{'variant':<22} {'tokens':>7} {'ms':>9} {'gain':>7}"
+        print(header)
+        print("-" * len(header))
+        for tokens in args.tokens:
+            base = [torch.randn(1, tokens, args.heads, args.head_dim,
+                                device=device, dtype=dtype) for _ in range(3)]
+            q, k, v = (t.transpose(1, 2) for t in base)
+            qc, kc, vc = (t.contiguous() for t in (q, k, v))
+            cases = [
+                ("strided (baseline)", [q, k, v]),
+                ("q contiguous only", [qc, k, v]),
+                ("k contiguous only", [q, kc, v]),
+                ("v contiguous only", [q, k, vc]),
+                ("k+v (this package)", [q, kc, vc]),
+                ("q+k+v", [qc, kc, vc]),
+            ]
+            measured = [(label, measure(sdpa, tensors, args.iters))
+                        for label, tensors in cases]
+            base_ms = measured[0][1]
+            for label, ms in measured:
+                print(f"{label:<22} {tokens:>7} {ms:>9.1f} {base_ms / ms:>6.2f}x")
+            del base, q, k, v, qc, kc, vc
+            torch.cuda.empty_cache()
+        return 0
+
+    header = (f"{'backend':<10} {'tokens':>7} {'strided ms':>11} {'kv contig ms':>13} "
+              f"{'gain':>7} {'TF/s str':>9} {'TF/s kv':>8}")
     print(header)
     print("-" * len(header))
 
-    sdpa = torch.nn.functional.scaled_dot_product_attention
     best = 0.0
 
     for tokens in args.tokens:
@@ -110,34 +140,35 @@ def main() -> int:
         except RuntimeError as exc:
             print(f"{'?':<10} {tokens:>7}  allocation failed: {exc}")
             continue
-        strided = [t.transpose(1, 2) for t in base]
-        dense = [t.contiguous() for t in strided]
+        q, k, v = (t.transpose(1, 2) for t in base)
+        strided = [q, k, v]
+        kv_dense = [q, k.contiguous(), v.contiguous()]
 
         for name, be in backend_contexts(args.backend):
             try:
                 if be is None:
                     slow = measure(sdpa, strided, args.iters)
-                    fast = measure(sdpa, dense, args.iters)
+                    fast = measure(sdpa, kv_dense, args.iters)
                 else:
                     with torch.nn.attention.sdpa_kernel([be]):
                         slow = measure(sdpa, strided, args.iters)
-                        fast = measure(sdpa, dense, args.iters)
+                        fast = measure(sdpa, kv_dense, args.iters)
             except Exception as exc:
                 print(f"{name:<10} {tokens:>7}  skipped ({type(exc).__name__})")
                 continue
 
             gain = slow / fast if fast else 0.0
             best = max(best, gain)
-            print(f"{name:<10} {tokens:>7} {slow:>11.1f} {fast:>10.1f} {gain:>6.2f}x "
+            print(f"{name:<10} {tokens:>7} {slow:>11.1f} {fast:>13.1f} {gain:>6.2f}x "
                   f"{tflops(tokens, args.heads, args.head_dim, slow):>9.1f} "
-                  f"{tflops(tokens, args.heads, args.head_dim, fast):>9.1f}")
+                  f"{tflops(tokens, args.heads, args.head_dim, fast):>8.1f}")
 
-        del base, strided, dense
+        del base, q, k, v, strided, kv_dense
         torch.cuda.empty_cache()
 
     print()
     if best >= 1.5:
-        print(f"verdict: affected - contiguous is up to {best:.2f}x faster here.")
+        print(f"verdict: affected - copying k/v is up to {best:.2f}x faster here.")
         print("         Install comfyui-sdpa-contiguous (mode auto will enable itself).")
     elif best >= 1.15:
         print(f"verdict: marginal - best gain {best:.2f}x. Auto mode may stay off.")
